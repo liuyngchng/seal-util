@@ -2,8 +2,9 @@
 """seal-util — 印章识别服务（GLM-OCR，CPU 精简版）。
 
 对外端口 20003。内部起一个 Ollama（CPU / llama.cpp）加载 GLM-OCR GGUF 模型，
-Flask 提供 HTTP 接口：接收整页文档/图片，定位红色印章区域 → 裁剪 → GLM-OCR
-识别环形/中心文字，返回印章文字。
+Flask 提供 HTTP 接口：接收整页文档/图片，定位圆形/椭圆印章区域（不限颜色，
+红章走 HSV 检测、黑/蓝/复印章走灰度兜底）→ 裁剪 → GLM-OCR 识别环形/中心文字，
+返回印章文字。
 
 依赖（全部为 CPU、无 PyTorch / 无 GPU）：
     flask  opencv-python-headless  numpy  pillow  requests  pymupdf
@@ -14,6 +15,8 @@ Flask 提供 HTTP 接口：接收整页文档/图片，定位红色印章区域 
     OLLAMA_MODELS     Ollama 模型目录         默认 /opt/ollama/models
     GLM_OCR_MODEL     Ollama 模型名           默认 glm-ocr:q8_0
     SEAL_MIN_AREA     印章最小面积(像素)       默认 300
+    SEAL_MIN_CIRCULARITY 印章最小圆度         默认 0.6
+    SEAL_MIN_FILL     印章最小外接圆填充率     默认 0.78
     GLM_NUM_PREDICT   单次识别最大 token 数     默认 512
     LOG_DIR           日志目录                 默认 /app/logs
     LOG_LEVEL         日志级别                 默认 INFO
@@ -61,6 +64,10 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434")
 OLLAMA_MODELS = os.environ.get("OLLAMA_MODELS", "/opt/ollama/models")
 GLM_OCR_MODEL = os.environ.get("GLM_OCR_MODEL", "glm-ocr:q8_0")
 SEAL_MIN_AREA = int(os.environ.get("SEAL_MIN_AREA", "300"))
+# 圆形印章形状过滤阈值（红章路径与灰度兜底路径共用）：
+# circularity 越接近 1 越圆；fill 是外轮廓面积 / 最小外接圆面积，实心圆形环接近 1。
+SEAL_MIN_CIRCULARITY = float(os.environ.get("SEAL_MIN_CIRCULARITY", "0.6"))
+SEAL_MIN_FILL = float(os.environ.get("SEAL_MIN_FILL", "0.78"))
 GLM_NUM_PREDICT = int(os.environ.get("GLM_NUM_PREDICT", "512"))
 SEAL_PROMPT = "Text Recognition:"
 TLS_CERT_FILE = os.environ.get("TLS_CERT_FILE", "")
@@ -296,33 +303,15 @@ def _log_request(resp):
 # ---------------------------------------------------------------------------
 # 印章检测（红色像素 → 连通域 → 邻近合并）
 # ---------------------------------------------------------------------------
-def detect_red_seals(img_bgr: np.ndarray, min_area: int = SEAL_MIN_AREA) -> List[dict]:
-    """在整页 BGR 图像中定位红色印章区域，返回 [{x,y,w,h,area}, ...]（按面积降序）。"""
-    h, w = img_bgr.shape[:2]
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    m1 = cv2.inRange(hsv, (0, 50, 50), (10, 255, 255))
-    m2 = cv2.inRange(hsv, (160, 50, 50), (180, 255, 255))
-    mask = cv2.bitwise_or(m1, m2)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+def _merge_boxes(boxes: List[list]) -> List[list]:
+    """合并相邻连通域（环形文字与中心文字、以及断裂的圆弧）。
 
-    n, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
-    boxes: List[list] = []
-    for i in range(1, n):
-        x, y, bw, bh, area = stats[i]
-        if int(area) < min_area:
-            continue
-        boxes.append([int(x), int(y), int(bw), int(bh), int(area)])
-
-    if not boxes:
-        return []
-
-    boxes.sort(key=lambda b: b[4], reverse=True)
-
-    # 合并相邻连通域（环形文字与中心文字、以及断裂的圆弧）
+    入参/出参均为 [x, y, w, h, area] 列表。按面积降序贪心合并，gap 取当前两框
+    最大边的 0.25 倍。
+    """
+    boxes = sorted(boxes, key=lambda b: b[4], reverse=True)
     merged: List[list] = []
-    for b in boxes:
-        x, y, bw, bh, area = b
+    for x, y, bw, bh, area in boxes:
         placed = False
         for m in merged:
             mx, my, mw, mh, ma = m
@@ -340,11 +329,137 @@ def detect_red_seals(img_bgr: np.ndarray, min_area: int = SEAL_MIN_AREA) -> List
                 break
         if not placed:
             merged.append([x, y, bw, bh, area])
+    return merged
+
+
+def _box_overlap(a: dict, b: dict) -> float:
+    """两框 IoU（交集面积 / 并集面积），用于红章与灰度两条路径的结果去重。"""
+    ax1, ay1, ax2, ay2 = a["x"], a["y"], a["x"] + a["w"], a["y"] + a["h"]
+    bx1, by1, bx2, by2 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
+    ix = max(0, min(ax2, bx2) - max(ax1, bx1))
+    iy = max(0, min(ay2, by2) - max(ay1, by1))
+    inter = ix * iy
+    union = a["w"] * a["h"] + b["w"] * b["h"] - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _circular_components(mask: np.ndarray, min_area: int = SEAL_MIN_AREA) -> List[dict]:
+    """在二值 mask 上做连通域 + 圆形形状过滤，返回 [{x,y,w,h,area}, ...]。
+
+    判定一个连通域是「圆形/椭圆印章」的三个条件：
+      1. 面积 >= min_area；
+      2. 外轮廓 circularity >= SEAL_MIN_CIRCULARITY（接近圆的轮廓）；
+      3. 外轮廓面积 / 最小外接圆面积 >= SEAL_MIN_FILL（实心圆形/圆环，排除长条文字）。
+
+    返回前先做邻近合并（环形文字 + 中心文字合成整体），按面积降序。
+    """
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    boxes: List[list] = []
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if int(area) < min_area:
+            continue
+        roi = (labels[y:y + bh, x:x + bw] == i).astype(np.uint8)
+        # 找该连通域的外轮廓（RETR_CCOMP 层级里 parent == -1 即外轮廓）
+        cnts, hier = cv2.findContours(roi, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts or hier is None:
+            continue
+        ok = False
+        for j, c in enumerate(cnts):
+            if hier[0][j][3] != -1:
+                continue
+            ca = cv2.contourArea(c)
+            if ca < min_area:
+                continue
+            per = cv2.arcLength(c, True)
+            circ = 4 * np.pi * ca / (per * per) if per > 0 else 0.0
+            (_, _), r = cv2.minEnclosingCircle(c)
+            fill = ca / (np.pi * r * r) if r > 0 else 0.0
+            if circ >= SEAL_MIN_CIRCULARITY and fill >= SEAL_MIN_FILL:
+                ok = True
+                break
+        if not ok:
+            continue
+        boxes.append([int(x), int(y), int(bw), int(bh), int(area)])
 
     return [
         {"x": m[0], "y": m[1], "w": m[2], "h": m[3], "area": m[4]}
-        for m in merged
+        for m in _merge_boxes(boxes)
     ]
+
+
+def _gray_seal_boxes(img_bgr: np.ndarray, min_area: int = SEAL_MIN_AREA) -> List[dict]:
+    """灰度路径：定位黑/蓝/复印（非红）印章。
+
+    对灰度图做 Otsu 二值化（深色前景），提取外轮廓后用「最小外接圆填充率」
+    过滤，再排除掉接近整页的边框/大色块。只作为红章路径的兜底。
+    """
+    h, w = img_bgr.shape[:2]
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    # 小图（<2000px 短边）印章也偏小，用 cv2.THRESH_OTSU 会不稳；这里统一先做一次
+    # 自适应阈值更稳，但整页大图噪音多，改用 Otsu + 形态学收拢即可。
+    _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+    cnts, hier = cv2.findContours(th, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None:
+        return []
+
+    max_side = max(h, w)
+    boxes: List[list] = []
+    for i, c in enumerate(cnts):
+        if hier[0][i][3] != -1:  # 只要外轮廓
+            continue
+        area = cv2.contourArea(c)
+        if area < min_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        short = min(bw, bh)
+        # 排除整页边框 / 大面积色块：短边不能超过页面短边的 40%，也不能太小
+        if short < 60 or short > 0.4 * min(h, w):
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(c)
+        fill = area / (np.pi * r * r) if r > 0 else 0.0
+        if fill < SEAL_MIN_FILL:
+            continue
+        # 实心圆/圆环的短边与直径应接近
+        if short < 0.75 * (2 * r):
+            continue
+        boxes.append([int(x), int(y), int(bw), int(bh), int(area)])
+
+    return [
+        {"x": m[0], "y": m[1], "w": m[2], "h": m[3], "area": m[4]}
+        for m in _merge_boxes(boxes)
+    ]
+
+
+def detect_seals(img_bgr: np.ndarray, min_area: int = SEAL_MIN_AREA) -> List[dict]:
+    """定位整页 BGR 图像中的圆形/椭圆印章区域，返回 [{x,y,w,h,area}, ...]（按面积降序）。
+
+    主路径：红色像素（HSV 双区间）+ 圆形形状过滤（对红章最准）。
+    兜底路径：灰度 Otsu 二值化 + 最小外接圆填充率过滤（覆盖黑/蓝/复印章）。
+    两路结果按 IoU 去重，返回时按面积降序。
+    """
+    h, w = img_bgr.shape[:2]
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    m1 = cv2.inRange(hsv, (0, 50, 50), (10, 255, 255))
+    m2 = cv2.inRange(hsv, (160, 50, 50), (180, 255, 255))
+    red_mask = cv2.bitwise_or(m1, m2)
+    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+
+    red_boxes = _circular_components(red_mask, min_area)
+    gray_boxes = _gray_seal_boxes(img_bgr, min_area)
+
+    # 去重：灰度路径命中与红章重叠的区域时，保留红章结果（bbox 更贴合印章本身）
+    final = list(red_boxes)
+    for gb in gray_boxes:
+        dup = any(_box_overlap(gb, rb) > 0.5 for rb in red_boxes)
+        if not dup:
+            final.append(gb)
+
+    final.sort(key=lambda b: b["area"], reverse=True)
+    return final
 
 
 def crop_seal(img_bgr: np.ndarray, box: dict, pad_ratio: float = 0.12) -> np.ndarray:
@@ -500,13 +615,13 @@ def parse():
     h, w = img.shape[:2]
     _logger.info("parse started", {"img_w": w, "img_h": h})
     try:
-        seals = detect_red_seals(img)
+        seals = detect_seals(img)
         _logger.info("seal detection done", {"seal_count": len(seals)})
         seal_texts: List[str] = []
         regions: List[dict] = []
 
         if seals:
-            # 有红章：逐个裁剪识别
+            # 有印章：逐个裁剪识别
             for box in seals[:8]:  # 单页最多识别 8 个印章，够用
                 crop, (x1, y1, x2, y2) = crop_seal(img, box)
                 ocr_start = time.time()
@@ -524,23 +639,19 @@ def parse():
                               "duration_ms": ocr_ms})
             full_text = "\n".join(seal_texts)
         else:
-            # 无红章（可能是已裁剪的印章图，或蓝/黑章）：直接整图识别
+            # 未检测到印章：整图识别只作兜底，正文文字进 full_text，
+            # seal_text 保持空，has_seal 为 false（与「是否检测到印章」语义一致）。
             ocr_start = time.time()
             text = glm_ocr(img)
             ocr_ms = int((time.time() - ocr_start) * 1000)
-            seal_texts = _split_seal_text(text)
             full_text = text
-            if seal_texts:
-                regions.append({"bbox": [0, 0, img.shape[1], img.shape[0]], "text": text,
-                                "text_lines": seal_texts})
-            _logger.info("whole-image ocr done", {"line_count": len(seal_texts),
-                                                  "duration_ms": ocr_ms})
+            _logger.info("whole-image ocr done", {"duration_ms": ocr_ms})
 
-        _logger.info("parse done", {"has_seal": bool(seal_texts),
+        _logger.info("parse done", {"has_seal": bool(seals),
                                     "seal_text_count": len(seal_texts)})
         result = {
             "task_id": _task_id(),
-            "has_seal": bool(seal_texts),
+            "has_seal": bool(seals),
             "seal_text": seal_texts,
             "seal_regions": regions,
             "full_text": full_text,

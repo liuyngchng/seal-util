@@ -69,7 +69,7 @@ ENV TLS_CERT_FILE=/app/certs/cert.pem \
 # Ollama 运行时搜索 CPU 库的目录
 ENV OLLAMA_MODELS=/opt/ollama/models \
     OLLAMA_HOST=127.0.0.1:11434 \
-    OLLAMA_KEEP_ALIVE=24h \
+    OLLAMA_KEEP_ALIVE=-1 \
     OLLAMA_NUM_PARALLEL=2 \
     PORT=20003 \
     LOG_DIR=/app/logs \

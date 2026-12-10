@@ -34,11 +34,11 @@ fi
 docker stop "$CONTAINER" 2>/dev/null || true
 docker rm "$CONTAINER" 2>/dev/null || true
 
-echo "资源分配：宿主机 ${TOTAL_CPUS} 核 / 可用 ${MEM_AVAIL_KB:-未知}KB，本服务分配 ${CPUS_HALF} 核"
+echo -e "\033[1;31m资源分配：宿主机 ${TOTAL_CPUS} 核 / 可用内存 ${MEM_AVAIL_GB}GB，本服务分配 ${CPUS_HALF} 核\033[0m"
 if [[ -n "${MEM_HALF_MB:-}" && "$MEM_HALF_MB" != "0" ]]; then
-  echo "          内存上限 ${MEM_HALF_MB}MB，OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}"
+  echo -e "          \033[1;31m内存上限 ${MEM_HALF_GB}GB，OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}\033[0m"
 else
-  echo "          不限制内存，OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}"
+  echo -e "          \033[1;31m不限制内存，OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}\033[0m"
 fi
 
 MEM_ARGS=()

@@ -30,7 +30,7 @@ fi
 docker stop "$CONTAINER" 2>/dev/null || true
 docker rm "$CONTAINER" 2>/dev/null || true
 
-echo "资源分配：宿主机 ${TOTAL_CPUS} 核，本服务并发 OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}（host 模式不限制 CPU 配额）"
+echo -e "\033[1;31m资源分配：宿主机 ${TOTAL_CPUS} 核 / 可用内存 ${MEM_AVAIL_GB}GB，本服务并发 OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}（host 模式不限制 CPU 配额）\033[0m"
 
 echo "正在创建容器 $CONTAINER (--network host) ..."
 mkdir -p "$SCRIPT_DIR/logs"

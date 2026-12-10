@@ -20,7 +20,7 @@
 ```
 
 - **模型**：`glm-ocr:q8_0`（GGUF 量化，Ollama/llama.cpp 运行时），构建期从 Ollama registry 下载并打进镜像，**不经过 HuggingFace**。
-- **印章定位**：OpenCV 红色像素 HSV 检测 → 连通域 → 邻近合并（环形文字 + 中心文字合并为整体）。
+- **印章定位**：圆形/椭圆印章检测（不限颜色）——红色印章走 HSV 检测，黑/蓝/复印章走灰度 Otsu 兜底；两条路径都做形状过滤（圆度 + 最小外接圆填充率），环形文字 + 中心文字合并为整体。
 - **识别**：裁剪后的印章图交给 GLM-OCR，返回环形/中心文字。
 
 ## 为什么用 GLM-OCR（对比 PaddleOCR）
@@ -149,10 +149,10 @@ Content-Type: multipart/form-data   字段 file=图片/PDF
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `task_id` | string | 本次请求的 UUID v4，用于日志关联（响应头 `X-Task-Id` 同值） |
-| `has_seal` | bool | 是否识别到印章文字 |
-| `seal_text` | []string | 印章文字行（已清洗），兼容 doc-util 的 `seal_text` 语义 |
+| `has_seal` | bool | 是否**检测到圆形/椭圆印章**（不限颜色，与文字是否识别成功无关） |
+| `seal_text` | []string | 印章文字行（已清洗）；无印章时为 `[]` |
 | `seal_regions` | []object | 每个印章区域的坐标与原文 |
-| `full_text` | string | 全部识别文本 |
+| `full_text` | string | 全部识别文本（有印章时为印章文字，无印章时为整图兜底 OCR 文字） |
 
 示例：
 
@@ -253,6 +253,8 @@ tar -xzf seal-util-deploy-config.1.0.0.<ts>.tar.gz
 | `OLLAMA_MODELS` | /opt/ollama/models | 模型目录 |
 | `GLM_OCR_MODEL` | glm-ocr:q8_0 | Ollama 模型名 |
 | `SEAL_MIN_AREA` | 300 | 印章最小面积（像素） |
+| `SEAL_MIN_CIRCULARITY` | 0.6 | 印章外轮廓最小圆度（越接近 1 越圆） |
+| `SEAL_MIN_FILL` | 0.78 | 印章外轮廓 / 最小外接圆的最小填充率 |
 | `GLM_NUM_PREDICT` | 512 | 单次识别最大 token |
 | `GLM_TIMEOUT` | 300 | 识别超时（秒） |
 | `WORKERS` | 1 | gunicorn worker 数（单进程多线程即可，瓶颈在 Ollama 不在 Flask） |
