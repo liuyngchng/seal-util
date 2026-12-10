@@ -15,21 +15,42 @@ Flask 提供 HTTP 接口：接收整页文档/图片，定位红色印章区域 
     GLM_OCR_MODEL     Ollama 模型名           默认 glm-ocr:q8_0
     SEAL_MIN_AREA     印章最小面积(像素)       默认 300
     GLM_NUM_PREDICT   单次识别最大 token 数     默认 512
+    LOG_DIR           日志目录                 默认 /app/logs
+    LOG_LEVEL         日志级别                 默认 INFO
+    LOG_KEEP_DAYS     日志保留天数             默认 30
+    MAX_CONTENT_LENGTH 请求体上限(字节)        默认 64MB
+    WORKERS           gunicorn worker 数      默认 1
+    THREADS           每 worker 线程数         默认 8
+
+日志：同时写 stderr（docker logs 可用）与 LOG_DIR/server.log（按天滚动，
+前一天压缩为 server.log.<日期>.gz）。每个请求生成 UUID v4 作为 task_id，
+贯穿日志、响应头 X-Task-Id 与响应体 task_id 字段。
+
+部署：entrypoint.sh 用 gunicorn（gthread 单 worker 多线程）提供 HTTPS，
+满足强制 HTTPS 约束并限制线程数；Ollama 推理仍是串行（OLLAMA_NUM_PARALLEL=1）。
 """
 
 from __future__ import annotations
 
 import base64
+import contextvars
+import gzip
 import io
+import json
+import logging
 import os
+import shutil
 import sys
+import threading
 import time
+import uuid
+from datetime import datetime
 from typing import List, Optional
 
 import cv2
 import numpy as np
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, abort, g, jsonify, request
 from PIL import Image
 
 # ---------------------------------------------------------------------------
@@ -44,13 +65,232 @@ GLM_NUM_PREDICT = int(os.environ.get("GLM_NUM_PREDICT", "512"))
 SEAL_PROMPT = "Text Recognition:"
 TLS_CERT_FILE = os.environ.get("TLS_CERT_FILE", "")
 TLS_KEY_FILE = os.environ.get("TLS_KEY_FILE", "")
+LOG_DIR = os.environ.get("LOG_DIR", "/app/logs")
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+LOG_KEEP_DAYS = int(os.environ.get("LOG_KEEP_DAYS", "30"))
+MAX_CONTENT_LENGTH = int(os.environ.get("MAX_CONTENT_LENGTH", str(64 * 1024 * 1024)))  # 默认 64MB
+WORKERS = int(os.environ.get("WORKERS", "1"))
+THREADS = int(os.environ.get("THREADS", "8"))
 
 OLLAMA_BASE = f"http://{OLLAMA_HOST}"
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 # 关闭 Werkzeug 的终端颜色探测，避免 docker logs 里出现 ^[[... 控制码
 import flask.cli
 flask.cli.show_server_banner = lambda *a, **k: None  # 同时去掉启动 banner 噪音
+
+
+# ---------------------------------------------------------------------------
+# 日志（对齐 doc-util：stderr + LOG_DIR/server.log 每日滚动，前一天 gzip 压缩）
+# 格式：2026-12-10 11:28:46.123 level=INFO msg="request" task_id=... key=value ...
+# ---------------------------------------------------------------------------
+_task_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("task_id", default="")
+_logger = logging.getLogger("seal-util")
+
+
+class _SealFormatter(logging.Formatter):
+    """自定义文本格式：本地时区毫秒时间戳 + level=... + task_id=... + msg=... + key=value。
+
+    特殊处理：key 为 `json` 的字段原样输出（不做引号/换行转义），并另起一行，
+    让 JSON 以多行可读形式出现在日志里。
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S") \
+            + f".{int(record.msecs):03d}"
+        parts = [f"{ts} level={record.levelname}"]
+        task_id = _task_id_var.get()
+        if task_id:
+            parts.append(f"task_id={_quote(task_id)}")
+        parts.append(f"msg={_quote(str(record.msg))}")
+        raw_json = None
+        if record.args:
+            for key, value in _attr_pairs(record.args):
+                if key == "json":
+                    raw_json = str(value)
+                    continue
+                parts.append(f"{key}={_quote(str(value))}")
+        if record.exc_info:
+            parts.append(f"error={_quote(self.formatException(record.exc_info))}")
+        line = " ".join(parts)
+        if raw_json is not None:
+            line += "\n" + raw_json
+        return line + "\n"
+
+
+def _quote(s: str) -> str:
+    """仅在必要时加引号（含空格/=/"\\/控制字符时），对齐 doc-util 的 quoting 规则。
+
+    换行/制表符转成可见转义（\\n、\\r、\\t），保证一条日志始终占一行。
+    """
+    if not s:
+        return '""'
+    needs = any(ch <= " " or ch in '="\\' for ch in s)
+    escaped = (s.replace("\\", "\\\\").replace('"', '\\"')
+               .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))
+    if needs:
+        return '"' + escaped + '"'
+    return escaped
+
+
+def _attr_pairs(args) -> list:
+    """把日志的额外参数解析成 (key, value) 列表。约定调用方传 dict 或成对 key,value。"""
+    if isinstance(args, dict):
+        return list(args.items())
+    if args and isinstance(args, tuple):
+        # 支持 logger.info("msg", "key", value, ...) 的成对形式
+        pairs = []
+        it = iter(args)
+        for k in it:
+            try:
+                pairs.append((str(k), next(it)))
+            except StopIteration:
+                pairs.append((str(k), ""))
+        return pairs
+    return []
+
+
+class _DailyRotatingFileHandler(logging.Handler):
+    """写 LOG_DIR/server.log，跨天时把前一天的日志 gzip 压缩为 server.log.<日期>.gz。"""
+
+    def __init__(self, log_dir: str, base: str = "server.log", keep_days: int = 30):
+        super().__init__()
+        self.log_dir = log_dir
+        self.base = base
+        self.keep_days = keep_days
+        self.path = os.path.join(log_dir, base)
+        self._lock = threading.Lock()
+        self._fh = None
+        self._open_date = ""
+        os.makedirs(log_dir, exist_ok=True)
+        self._rotate()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            with self._lock:
+                self._rotate()
+                if self._fh:
+                    self._fh.write(self.format(record))
+                    self._fh.flush()
+        except Exception:
+            self.handleError(record)
+
+    def _rotate(self) -> None:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self._fh is not None and self._open_date == today:
+            return
+        # 关闭并压缩上一个日志文件
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+            self._compress(self.path, self._open_date)
+        elif os.path.exists(self.path):
+            # 启动时已存在昨天的日志，先压缩
+            prev = datetime.fromtimestamp(os.path.getmtime(self.path)).strftime("%Y-%m-%d")
+            if prev != today:
+                self._compress(self.path, prev)
+        self._fh = open(self.path, "a", encoding="utf-8")
+        self._open_date = today
+        self._prune()
+
+    def _compress(self, src: str, date: str) -> None:
+        if not date or not os.path.exists(src):
+            return
+        dst = os.path.join(self.log_dir, f"{self.base}.{date}.gz")
+        try:
+            if os.path.exists(dst):
+                os.remove(dst)
+            with open(src, "rb") as f_in, gzip.open(dst, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            os.remove(src)
+        except OSError:
+            pass  # 压缩失败不影响服务
+
+    def _prune(self) -> None:
+        if self.keep_days <= 0:
+            return
+        cutoff = time.time() - self.keep_days * 86400
+        try:
+            for name in os.listdir(self.log_dir):
+                if name.startswith(self.base + ".") and name.endswith(".gz"):
+                    p = os.path.join(self.log_dir, name)
+                    if os.path.getmtime(p) < cutoff:
+                        os.remove(p)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+        super().close()
+
+
+def _setup_logging() -> None:
+    level = getattr(logging, LOG_LEVEL, logging.INFO)
+    _logger.setLevel(level)
+    _logger.propagate = False
+
+    formatter = _SealFormatter()
+
+    # 1) stderr：保证 docker logs 可用
+    stream = logging.StreamHandler(sys.stderr)
+    stream.setFormatter(formatter)
+    _logger.addHandler(stream)
+
+    # 2) 文件日志：LOG_DIR/server.log，每日滚动
+    try:
+        file_handler = _DailyRotatingFileHandler(LOG_DIR, "server.log", LOG_KEEP_DAYS)
+        file_handler.setFormatter(formatter)
+        _logger.addHandler(file_handler)
+        _logger.info("file logging enabled", {"log_dir": LOG_DIR})
+    except OSError as e:
+        _logger.warning("file logging disabled", {"error": str(e)})
+
+
+_setup_logging()
+
+
+def new_task_id() -> str:
+    """生成 UUID v4（RFC 4122 规范格式），对齐 doc-util 的 taskid。"""
+    return str(uuid.uuid4())
+
+
+def _client_addr() -> str:
+    """优先取 X-Forwarded-For 首个地址（反代后仍能拿到真实来源），否则 remote_addr。"""
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote_addr or "-"
+
+
+@app.before_request
+def _assign_task_id():
+    g.task_id = new_task_id()
+    _task_id_var.set(g.task_id)
+    g.seal_start = time.time()
+
+
+@app.after_request
+def _log_request(resp):
+    task_id = getattr(g, "task_id", "")
+    _task_id_var.set(task_id)
+    duration_ms = int((time.time() - g.seal_start) * 1000) \
+        if hasattr(g, "seal_start") else -1
+    _logger.info(
+        "request",
+        {
+            "method": request.method,
+            "path": request.path,
+            "remote": _client_addr(),
+            "status": resp.status_code,
+            "duration_ms": duration_ms,
+        },
+    )
+    resp.headers["X-Task-Id"] = task_id
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -229,22 +469,39 @@ def _pdf_first_page_bgr(pdf_bytes: bytes) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # 路由
 # ---------------------------------------------------------------------------
+def _task_id() -> str:
+    return getattr(g, "task_id", "")
+
+
+def _resp(payload: dict, status: int):
+    """统一 JSON 响应：注入 task_id 字段，与 doc-util 的 task_id 注入一致。"""
+    payload = dict(payload)
+    payload.setdefault("task_id", _task_id())
+    resp = jsonify(payload)
+    resp.status_code = status
+    return resp
+
+
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "model": GLM_OCR_MODEL}), 200
+    return _resp({"status": "ok", "model": GLM_OCR_MODEL}, 200)
 
 
 @app.route("/glmocr/parse", methods=["POST"])
 @app.route("/parse", methods=["POST"])
 def parse():
-    """印章识别主接口。返回 has_seal / seal_text / full_text。"""
+    """印章识别主接口。返回 has_seal / seal_text / full_text / task_id。"""
     try:
         img = _load_image_bgr()
     except Exception as e:
-        return jsonify({"error": f"输入错误: {e}"}), 400
+        _logger.warning("input invalid", {"error": str(e)})
+        return _resp({"error": f"输入错误: {e}"}, 400)
 
+    h, w = img.shape[:2]
+    _logger.info("parse started", {"img_w": w, "img_h": h})
     try:
         seals = detect_red_seals(img)
+        _logger.info("seal detection done", {"seal_count": len(seals)})
         seal_texts: List[str] = []
         regions: List[dict] = []
 
@@ -252,7 +509,9 @@ def parse():
             # 有红章：逐个裁剪识别
             for box in seals[:8]:  # 单页最多识别 8 个印章，够用
                 crop, (x1, y1, x2, y2) = crop_seal(img, box)
+                ocr_start = time.time()
                 text = glm_ocr(crop)
+                ocr_ms = int((time.time() - ocr_start) * 1000)
                 lines = _split_seal_text(text)
                 seal_texts.extend(lines)
                 regions.append({
@@ -260,30 +519,52 @@ def parse():
                     "text": text,
                     "text_lines": lines,
                 })
+                _logger.info("seal ocr done",
+                             {"bbox": [x1, y1, x2, y2], "line_count": len(lines),
+                              "duration_ms": ocr_ms})
             full_text = "\n".join(seal_texts)
         else:
             # 无红章（可能是已裁剪的印章图，或蓝/黑章）：直接整图识别
+            ocr_start = time.time()
             text = glm_ocr(img)
+            ocr_ms = int((time.time() - ocr_start) * 1000)
             seal_texts = _split_seal_text(text)
             full_text = text
             if seal_texts:
                 regions.append({"bbox": [0, 0, img.shape[1], img.shape[0]], "text": text,
                                 "text_lines": seal_texts})
+            _logger.info("whole-image ocr done", {"line_count": len(seal_texts),
+                                                  "duration_ms": ocr_ms})
 
-        return jsonify({
+        _logger.info("parse done", {"has_seal": bool(seal_texts),
+                                    "seal_text_count": len(seal_texts)})
+        result = {
+            "task_id": _task_id(),
             "has_seal": bool(seal_texts),
             "seal_text": seal_texts,
             "seal_regions": regions,
             "full_text": full_text,
             "model": GLM_OCR_MODEL,
-        }), 200
+        }
+        # 完整输出 JSON 打印到日志（含真实印章文字，便于排查；用户要求不脱敏）。
+        # 使用 pretty JSON（indent=2, ensure_ascii=False），日志里原样可读、不做转义。
+        # task_id 一并写入 JSON，grep task_id 时头部行与 JSON 块都能命中，便于并发关联。
+        _logger.info("parse response",
+                     {"json": json.dumps(result, ensure_ascii=False, indent=2)})
+        return _resp(result, 200)
     except Exception as e:
-        return jsonify({"error": f"识别失败: {e}"}), 500
+        _logger.error("parse failed", {"error": str(e)})
+        return _resp({"error": f"识别失败: {e}"}, 500)
 
 
 @app.errorhandler(404)
 def not_found(_e):
-    return jsonify({"error": "not found"}), 404
+    return _resp({"error": "not found"}, 404)
+
+
+@app.errorhandler(413)
+def too_large(_e):
+    return _resp({"error": "请求体过大（超过限制）"}, 413)
 
 
 if __name__ == "__main__":

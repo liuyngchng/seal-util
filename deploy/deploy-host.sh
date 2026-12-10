@@ -17,6 +17,11 @@ VERSION="1.0.0"
 IMAGE="seal-util:$VERSION"
 PORT="${PORT:-20003}"
 
+# 探测宿主机资源，默认分配一半 CPU 给本服务。
+# 注意：host 网络模式下 Docker 不隔离 CPU（--cpus 会被忽略），
+# 因此 NUM_PARALLEL 按「总核数一半」推导，实际用核由 llama.cpp 自行收敛。
+source "$SCRIPT_DIR/deploy/common.sh"
+
 if ! docker image inspect "$IMAGE" &>/dev/null; then
   echo "错误：镜像 $IMAGE 不存在，请先执行 ./build/build.sh"
   exit 1
@@ -25,11 +30,16 @@ fi
 docker stop "$CONTAINER" 2>/dev/null || true
 docker rm "$CONTAINER" 2>/dev/null || true
 
+echo "资源分配：宿主机 ${TOTAL_CPUS} 核，本服务并发 OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}（host 模式不限制 CPU 配额）"
+
 echo "正在创建容器 $CONTAINER (--network host) ..."
+mkdir -p "$SCRIPT_DIR/logs"
 docker run -dit --name "$CONTAINER" \
   --restart unless-stopped \
   --network host \
   -e PORT="$PORT" \
+  -e OLLAMA_NUM_PARALLEL="$NUM_PARALLEL" \
+  -v "$SCRIPT_DIR/logs:/app/logs" \
   "$IMAGE"
 
 echo "容器 $CONTAINER 已启动"

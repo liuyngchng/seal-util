@@ -4,3 +4,4 @@ numpy>=1.26.0
 pillow>=10.0.0
 requests>=2.32.0
 pymupdf>=1.24.0
+gunicorn>=21.2.0

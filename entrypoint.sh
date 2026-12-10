@@ -42,4 +42,15 @@ echo "[entrypoint] available models:"
 /usr/bin/ollama list 2>&1 || true
 
 echo "[entrypoint] starting Flask (HTTPS) on :${PORT:-20003}"
-exec python3 /app/app.py
+# gunicorn：单 worker 多线程（gthread），与 Flask threaded=True 语义一致但线程数可控；
+# 原生 --certfile/--keyfile 提供 TLS，满足强制 HTTPS 约束。
+exec python3 -m gunicorn app:app \
+  --bind "0.0.0.0:${PORT:-20003}" \
+  --workers "${WORKERS:-1}" \
+  --worker-class gthread \
+  --threads "${THREADS:-8}" \
+  --certfile "$TLS_CERT_FILE" \
+  --keyfile "$TLS_KEY_FILE" \
+  --timeout 600 \
+  --graceful-timeout 30 \
+  --error-logfile -

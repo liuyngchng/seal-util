@@ -16,6 +16,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="1.0.0"
 IMAGE="seal-util:$VERSION"
 
+# 探测宿主机资源，默认分配一半 CPU/内存给本服务
+source "$SCRIPT_DIR/deploy/common.sh"
+
 if ! docker image inspect "$IMAGE" &>/dev/null; then
   echo "错误：镜像 $IMAGE 不存在，请先执行 ./build/build.sh"
   exit 1
@@ -31,10 +34,27 @@ fi
 docker stop "$CONTAINER" 2>/dev/null || true
 docker rm "$CONTAINER" 2>/dev/null || true
 
+echo "资源分配：宿主机 ${TOTAL_CPUS} 核 / 可用 ${MEM_AVAIL_KB:-未知}KB，本服务分配 ${CPUS_HALF} 核"
+if [[ -n "${MEM_HALF_MB:-}" && "$MEM_HALF_MB" != "0" ]]; then
+  echo "          内存上限 ${MEM_HALF_MB}MB，OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}"
+else
+  echo "          不限制内存，OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}"
+fi
+
+MEM_ARGS=()
+if [[ "${MEM_HALF_MB:-0}" != "0" ]]; then
+  MEM_ARGS=(--memory "${MEM_HALF_MB}m")
+fi
+
 echo "正在创建容器 $CONTAINER ..."
+mkdir -p "$SCRIPT_DIR/logs"
 docker run -dit --name "$CONTAINER" \
   --restart unless-stopped \
   --network llm_net \
+  --cpus "$CPUS_HALF" \
+  "${MEM_ARGS[@]}" \
+  -e OLLAMA_NUM_PARALLEL="$NUM_PARALLEL" \
+  -v "$SCRIPT_DIR/logs:/app/logs" \
   -p 20003:20003 \
   "$IMAGE"
 

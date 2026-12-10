@@ -70,8 +70,14 @@ ENV TLS_CERT_FILE=/app/certs/cert.pem \
 ENV OLLAMA_MODELS=/opt/ollama/models \
     OLLAMA_HOST=127.0.0.1:11434 \
     OLLAMA_KEEP_ALIVE=24h \
-    OLLAMA_NUM_PARALLEL=1 \
-    PORT=20003
+    OLLAMA_NUM_PARALLEL=2 \
+    PORT=20003 \
+    LOG_DIR=/app/logs \
+    WORKERS=1 \
+    THREADS=8
+
+# 日志目录（宿主机可挂载 ./logs 到这里，避免日志随容器销毁）
+RUN mkdir -p /app/logs
 
 # 显式声明端口（容器内外均 20003）
 EXPOSE 20003

@@ -39,13 +39,14 @@
 ```
 seal-util/
 ├── app.py                  # Flask 服务（红章定位 + GLM-OCR 识别）
-├── entrypoint.sh           # 容器入口（先起 Ollama 再起 Flask）
+├── entrypoint.sh           # 容器入口（先起 Ollama 再起 gunicorn/Flask）
 ├── requirements.txt        # Python 依赖（CPU）
 ├── build/
 │   ├── Dockerfile          # 镜像构建
 │   ├── build.sh            # 一键构建（下载模型 + 提取运行时 + 打包镜像）
 │   └── delivery.sh         # 交付（导出镜像 tar.gz + 部署包）
 ├── deploy/
+│   ├── common.sh           # 资源探测（CPU/内存/并发推导，两个部署脚本共用）
 │   ├── deploy.sh           # 部署（llm_net 网桥模式）
 │   └── deploy-host.sh      # 部署（host 网络模式）
 └── .scratch/               # 构建产物（模型 GGUF + Ollama CPU 运行时，可删除重建）
@@ -75,11 +76,39 @@ seal-util/
 # 或 host 网络模式（端口 20003）
 ./deploy/deploy-host.sh
 
-# 手动运行
-docker run -d --name seal-util -p 20003:20003 seal-util:1.0.0
+# 手动运行（网桥模式；日志目录挂到宿主机 ./logs）
+docker run -d --name seal-util -p 20003:20003 \
+  -v "$PWD/logs:/app/logs" \
+  seal-util:1.0.0
 ```
 
 > 访问走 HTTPS，证书为自签名，curl 需带 `-k`。
+
+### 资源自动分配（部署脚本内置）
+
+`deploy/common.sh` 会在部署时探测宿主机资源，默认**分配一半 CPU / 内存**给本服务，并据此推导并发数：
+
+| 探测项 | 变量 | 分配策略 |
+|---|---|---|
+| CPU 核数 | `--cpus` | `nproc / 2`（cgroup 硬隔离，llama.cpp 读配额自动收敛线程） |
+| 内存 | `--memory` | 可用内存 / 2 |
+| 并发请求数 | `OLLAMA_NUM_PARALLEL` | 按「分配到的核数」保守映射：≥16→3、≥8→2、<8→1 |
+
+> ⚠️ **不要**把 `OLLAMA_NUM_PARALLEL` 理解成「用几个核」——它是「同时跑几个识别请求」。真正限制核数的是 `--cpus`。
+>
+> `host` 网络模式下 Docker 会忽略 `--cpus`，因此只传 `OLLAMA_NUM_PARALLEL`（按总核数一半推导），实际用核由 llama.cpp 自行收敛。
+
+环境变量覆盖（部署时按需）：
+
+```bash
+SEAL_CPUS=8               # 显式指定分配的核数
+SEAL_MEMORY_MB=0          # 不限制内存
+OLLAMA_NUM_PARALLEL=2     # 显式指定并发请求数
+
+SEAL_CPUS=8 OLLAMA_NUM_PARALLEL=2 ./deploy/deploy.sh
+```
+
+> 并发数是保守建议值：CPU 推理 decode 阶段吃内存带宽而非纯算力，并行过多反而整体变慢。部署后建议用「同图 2 并发压测」实测确认（见下方「并发与性能」）。
 
 ## API
 
@@ -87,7 +116,7 @@ docker run -d --name seal-util -p 20003:20003 seal-util:1.0.0
 
 ```
 GET /health
-→ 200 {"status":"ok","model":"glm-ocr:q8_0"}
+→ 200 {"status":"ok","model":"glm-ocr:q8_0","task_id":"<uuid>"}
 ```
 
 ```bash
@@ -106,6 +135,7 @@ Content-Type: multipart/form-data   字段 file=图片/PDF
 
 ```json
 {
+  "task_id": "0bf9909d-0f1d-49f1-875c-b9745ca12589",
   "has_seal": true,
   "seal_text": ["XX科技有限公司", "财务专用章", "91310000XXXXXXXX"],
   "seal_regions": [
@@ -118,6 +148,7 @@ Content-Type: multipart/form-data   字段 file=图片/PDF
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
+| `task_id` | string | 本次请求的 UUID v4，用于日志关联（响应头 `X-Task-Id` 同值） |
 | `has_seal` | bool | 是否识别到印章文字 |
 | `seal_text` | []string | 印章文字行（已清洗），兼容 doc-util 的 `seal_text` 语义 |
 | `seal_regions` | []object | 每个印章区域的坐标与原文 |
@@ -138,11 +169,58 @@ curl -k -X POST https://localhost:20003/parse \
   -d '{"image":"<base64>"}'
 ```
 
-## 性能与资源
+## 日志
 
-- **内存**：模型加载后约占用 ~2GB；推理峰值建议预留 ≥16GB（服务器 32C/64GB 充足）。
-- **速度**：单枚印章 CPU 推理约数秒~数十秒（视 CPU 与图像大小）。32C 服务器明显快于笔记本。
-- **并发**：默认 `OLLAMA_NUM_PARALLEL=1`，一次识别一个请求，避免 CPU 内存抖动。
+日志同时写 **stderr**（`docker logs` 可见）与 **`/app/logs/server.log`**（文件日志）：
+
+```bash
+docker logs -f seal-util        # 控制台输出
+tail -f logs/server.log         # 文件日志（宿主机 ./logs 已挂载进容器 /app/logs）
+```
+
+- **按天滚动**：跨天时前一天日志自动 gzip 为 `server.log.<日期>.gz`，默认保留 30 天（`LOG_KEEP_DAYS`）。
+- 每个请求生成 UUID v4 作为 `task_id`，贯穿日志行、响应头 `X-Task-Id` 与响应体 `task_id` 字段，便于把一个请求的前后日志串起来。
+- 日志只记录元信息（时间、来源、图片尺寸、印章数、耗时、成功/失败），**不记录识别出的印章文字或原始图片**。
+
+## 并发与性能
+
+### 两层并发模型
+
+| 层 | 机制 | 说明 |
+|---|---|---|
+| HTTP 接入 | gunicorn（gthread 单 worker 多线程） | 默认 8 线程（`THREADS`），多个请求可同时接入 |
+| 模型推理 | Ollama | 由 `OLLAMA_NUM_PARALLEL` 限制（见资源分配），超出并发数的请求在 Ollama 内部排队 |
+
+### 为什么并发数不设大
+
+CPU 上 GLM-OCR 推理的 decode 阶段**吃内存带宽而非纯算力**（每生成 1 token 要读一遍全部权重）。`OLLAMA_NUM_PARALLEL` 调大后：
+
+- 每个请求分到的核和带宽都被平分，**单请求延迟恶化**；
+- 总吞吐的边际收益递减（带宽饱和后不再涨）。
+
+所以默认用保守小值（2~3），而非「核数 / 2」。
+
+### 内存与速度
+
+- **内存**：模型加载后约 ~2GB；推理峰值建议预留 ≥16GB。
+- **速度**：单枚印章 CPU 推理约数秒~数十秒（视 CPU 与图像大小）。
+
+### 压测确认并发数
+
+部署后建议用同一张印章图实测 2 并发，看单请求耗时是否可接受：
+
+```bash
+# 同一张图并发发 2 个请求，观察各自 time_total
+for i in 1 2; do
+  curl -k -s -w "req$i total=%{time_total}s\n" \
+    -X POST https://localhost:20003/parse \
+    -F 'file=@/tmp/seal.png' -o /tmp/out$i.json &
+done
+wait
+```
+
+- 2 并发各自耗时 ≤ 单请求 ~1.6 倍 → 带宽有余量，可考虑调大 `OLLAMA_NUM_PARALLEL`；
+- 接近 ~2 倍 → 带宽已饱和，当前值合适。
 
 ## 离线交付
 
@@ -164,6 +242,8 @@ tar -xzf seal-util-deploy-config.1.0.0.<ts>.tar.gz
 
 ## 环境变量
 
+### 服务内（镜像默认值）
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PORT` | 20003 | Flask 对外端口 |
@@ -175,6 +255,20 @@ tar -xzf seal-util-deploy-config.1.0.0.<ts>.tar.gz
 | `SEAL_MIN_AREA` | 300 | 印章最小面积（像素） |
 | `GLM_NUM_PREDICT` | 512 | 单次识别最大 token |
 | `GLM_TIMEOUT` | 300 | 识别超时（秒） |
+| `WORKERS` | 1 | gunicorn worker 数（单进程多线程即可，瓶颈在 Ollama 不在 Flask） |
+| `THREADS` | 8 | 每 worker 线程数（HTTP 接入并发上限） |
+| `MAX_CONTENT_LENGTH` | 67108864 (64MB) | 请求体大小上限（字节），超限返回 413 |
+| `LOG_DIR` | /app/logs | 文件日志目录 |
+| `LOG_LEVEL` | INFO | 日志级别 |
+| `LOG_KEEP_DAYS` | 30 | 压缩日志保留天数 |
+
+### 部署脚本（`deploy/common.sh` 探测，可用环境变量覆盖）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SEAL_CPUS` | `nproc / 2` | 分配给本服务的 CPU 核数（传给 `--cpus`） |
+| `SEAL_MEMORY_MB` | 可用内存 / 2 | 分配给本服务的内存上限（MB）；0 = 不限制 |
+| `OLLAMA_NUM_PARALLEL` | 按核数映射（≥16→3、≥8→2、<8→1） | Ollama 并发请求数 |
 
 ## 许可证
 
