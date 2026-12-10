@@ -3,6 +3,9 @@
 *.tar
 *.tar.gz
 
+# 自签名证书（含私钥，不入库；构建时由 build/gen_cert.sh 重新生成）
+certs/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -42,9 +42,11 @@ echo "容器 $CONTAINER 已启动"
 docker ps | grep "$CONTAINER" --color=always || true
 
 echo -e "\n\033[1;32m══════════════════════════════════════════════════════════════\033[0m"
-echo -e "\033[1;32m  访问地址（宿主机 / llm_net 网桥内）：                    \033[0m"
-echo -e "\033[1;32m      http://localhost:20003/health                        \033[0m"
-echo -e "\033[1;32m      http://seal-util:20003/health （网桥内）             \033[0m"
+echo -e "\033[1;32m  访问地址（宿主机 / llm_net 网桥内，HTTPS 自签证书）：        \033[0m"
+echo -e "\033[1;32m      https://localhost:20003/health                          \033[0m"
+echo -e "\033[1;32m      https://seal-util:20003/health （网桥内）               \033[0m"
+echo -e "\033[1;32m  注意：证书为自签名（SAN: localhost,seal-util），需 -k       \033[0m"
+echo -e "\033[1;32m      curl -k https://localhost:20003/health                  \033[0m"
 echo -e "\033[1;32m══════════════════════════════════════════════════════════════\033[0m\n"
 
 docker logs -f "$CONTAINER"

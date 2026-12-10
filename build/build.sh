@@ -90,15 +90,21 @@ else
   echo "  运行时已存在，跳过。"
 fi
 
-# ── 3. 构建镜像 ─────────────────────────────────────────────────
-echo "=== [3/4] 构建镜像 $IMAGE ==="
+# ── 3. 生成自签名证书（强制 HTTPS）──────────────────────────────
+echo "=== [3/4] 生成自签名证书 ==="
+"$SCRIPT_DIR/build/gen_cert.sh"
+mkdir -p "$SCRIPT_DIR/certs"
+# gen_cert.sh 已输出到 certs/，这里无需额外 staging
+
+# ── 4. 构建镜像 ─────────────────────────────────────────────────
+echo "=== [4/4] 构建镜像 $IMAGE ==="
 docker buildx build --load \
   ${PROGRESS:+"$PROGRESS"} \
   -t "$IMAGE" \
   -f "$SCRIPT_DIR/build/Dockerfile" \
   "$SCRIPT_DIR"
 
-# ── 4. 清理悬空镜像 ─────────────────────────────────────────────
+# ── 5. 清理悬空镜像 ─────────────────────────────────────────────
 if $PRUNE; then
   docker image prune -f >/dev/null 2>&1 || true
 fi
@@ -110,7 +116,7 @@ echo ""
 echo "  运行:"
 echo "    docker run -d --name seal-util -p 20003:20003 $IMAGE"
 echo "  测试:"
-echo "    curl http://localhost:20003/health"
-echo "    curl -X POST http://localhost:20003/parse -F 'file=@seal.png'"
+echo "    curl -k https://localhost:20003/health"
+echo "    curl -k -X POST https://localhost:20003/parse -F 'file=@seal.png'"
 echo ""
 echo "  交付（导出镜像 + 部署包）: ./build/delivery.sh"

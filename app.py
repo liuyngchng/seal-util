@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import sys
 import time
 from typing import List, Optional
 
@@ -41,10 +42,15 @@ GLM_OCR_MODEL = os.environ.get("GLM_OCR_MODEL", "glm-ocr:q8_0")
 SEAL_MIN_AREA = int(os.environ.get("SEAL_MIN_AREA", "300"))
 GLM_NUM_PREDICT = int(os.environ.get("GLM_NUM_PREDICT", "512"))
 SEAL_PROMPT = "Text Recognition:"
+TLS_CERT_FILE = os.environ.get("TLS_CERT_FILE", "")
+TLS_KEY_FILE = os.environ.get("TLS_KEY_FILE", "")
 
 OLLAMA_BASE = f"http://{OLLAMA_HOST}"
 
 app = Flask(__name__)
+# 关闭 Werkzeug 的终端颜色探测，避免 docker logs 里出现 ^[[... 控制码
+import flask.cli
+flask.cli.show_server_banner = lambda *a, **k: None  # 同时去掉启动 banner 噪音
 
 
 # ---------------------------------------------------------------------------
@@ -282,4 +288,14 @@ def not_found(_e):
 
 if __name__ == "__main__":
     _wait_ollama()
-    app.run(host="0.0.0.0", port=PORT, threaded=True)
+    # 强制 HTTPS：必须有证书，缺证书直接报错退出，不回退 HTTP
+    if not (TLS_CERT_FILE and TLS_KEY_FILE):
+        print("FATAL: TLS_CERT_FILE / TLS_KEY_FILE 未设置，seal-util 必须启用 HTTPS", flush=True)
+        sys.exit(1)
+    if not os.path.isfile(TLS_CERT_FILE):
+        print(f"FATAL: 证书文件不存在: {TLS_CERT_FILE}", flush=True)
+        sys.exit(1)
+    if not os.path.isfile(TLS_KEY_FILE):
+        print(f"FATAL: 私钥文件不存在: {TLS_KEY_FILE}", flush=True)
+        sys.exit(1)
+    app.run(host="0.0.0.0", port=PORT, threaded=True, ssl_context=(TLS_CERT_FILE, TLS_KEY_FILE))

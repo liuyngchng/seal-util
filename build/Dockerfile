@@ -60,6 +60,12 @@ COPY app.py /app/app.py
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
+# ── 自签名证书（强制 HTTPS，构建期由 gen_cert.sh 生成）────────
+# 无证书时服务直接退出，不回退 HTTP。
+COPY certs/cert.pem certs/key.pem /app/certs/
+ENV TLS_CERT_FILE=/app/certs/cert.pem \
+    TLS_KEY_FILE=/app/certs/key.pem
+
 # Ollama 运行时搜索 CPU 库的目录
 ENV OLLAMA_MODELS=/opt/ollama/models \
     OLLAMA_HOST=127.0.0.1:11434 \
@@ -70,8 +76,8 @@ ENV OLLAMA_MODELS=/opt/ollama/models \
 # 显式声明端口（容器内外均 20003）
 EXPOSE 20003
 
-# 健康检查：Flask /health
+# 健康检查：Flask /health（HTTPS，自签证书需 -k）
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
-    CMD curl -sf http://127.0.0.1:20003/health || exit 1
+    CMD curl -sfk https://127.0.0.1:20003/health || exit 1
 
 ENTRYPOINT ["/app/entrypoint.sh"]

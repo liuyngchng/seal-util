@@ -33,20 +33,21 @@ POST /glmocr/parse    （兼容别名）
 | JSON 路径 | `application/json` | `image`（服务器本地文件路径） |
 
 > 说明：离线运行，**不支持远程 URL** 输入。PDF 仅识别首页。
+> 服务为 **HTTPS**（自签名证书），curl 需带 `-k`。
 
 ### 请求示例
 
 ```bash
 # 文件上传
-curl -X POST http://localhost:20003/parse -F 'file=@seal.png'
+curl -k -X POST https://localhost:20003/parse -F 'file=@seal.png'
 
 # base64
-curl -X POST http://localhost:20003/parse \
+curl -k -X POST https://localhost:20003/parse \
   -H 'Content-Type: application/json' \
   -d '{"image":"<base64>"}'
 
 # PDF
-curl -X POST http://localhost:20003/parse -F 'file=@document.pdf'
+curl -k -X POST https://localhost:20003/parse -F 'file=@document.pdf'
 ```
 
 ### 成功响应
@@ -56,18 +57,18 @@ curl -X POST http://localhost:20003/parse -F 'file=@document.pdf'
 {
   "has_seal": true,
   "seal_text": [
-    "中国石油天然气股份有限公司四川销售分公司",
-    "发票专用章",
-    "510105711890927"
+    "XX科技有限公司",
+    "财务专用章",
+    "91310000XXXXXXXX"
   ],
   "seal_regions": [
     {
       "bbox": [497, 982, 984, 1386],
-      "text": "中国石油天然气股份有限公司四川销售分公司\n发票专用章\n510105711890927",
-      "text_lines": ["中国石油天然气股份有限公司四川销售分公司", "发票专用章", "510105711890927"]
+      "text": "XX科技有限公司\n财务专用章\n91310000XXXXXXXX",
+      "text_lines": ["XX科技有限公司", "财务专用章", "91310000XXXXXXXX"]
     }
   ],
-  "full_text": "中国石油天然气股份有限公司四川销售分公司\n发票专用章\n510105711890927",
+  "full_text": "XX科技有限公司\n财务专用章\n91310000XXXXXXXX",
   "model": "glm-ocr:q8_0"
 }
 ```

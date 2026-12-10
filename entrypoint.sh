@@ -5,6 +5,12 @@ set -euo pipefail
 export OLLAMA_HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
 export OLLAMA_MODELS="${OLLAMA_MODELS:-/opt/ollama/models}"
 
+# 强制 HTTPS：启动前先校验证书
+: "${TLS_CERT_FILE:?FATAL: TLS_CERT_FILE 未设置}"
+: "${TLS_KEY_FILE:?FATAL: TLS_KEY_FILE 未设置}"
+[[ -f "$TLS_CERT_FILE" ]] || { echo "FATAL: 证书文件不存在: $TLS_CERT_FILE"; exit 1; }
+[[ -f "$TLS_KEY_FILE" ]] || { echo "FATAL: 私钥文件不存在: $TLS_KEY_FILE"; exit 1; }
+
 mkdir -p /opt/ollama
 
 echo "[entrypoint] starting ollama (CPU)..."
@@ -35,5 +41,5 @@ echo "[entrypoint] ollama ready: $(curl -s http://${OLLAMA_HOST}/api/version)"
 echo "[entrypoint] available models:"
 /usr/bin/ollama list 2>&1 || true
 
-echo "[entrypoint] starting Flask on :${PORT:-20003}"
+echo "[entrypoint] starting Flask (HTTPS) on :${PORT:-20003}"
 exec python3 /app/app.py

@@ -60,9 +60,11 @@ seal-util/
 构建过程：
 1. 从 Ollama registry 拉取 `glm-ocr:q8_0`（~1.8GB，国内可达 CDN）
 2. 从官方 Ollama 镜像提取 CPU 运行时（剔除 CUDA/Vulkan/MLX）
-3. 构建镜像 `seal-util:1.0.0`
+3. 生成自签名证书（`build/gen_cert.sh`，RSA-2048，10 年，SAN: localhost,seal-util）
+4. 构建镜像 `seal-util:1.0.0`
 
 > 依赖源说明：Python 依赖走清华 PyPI 镜像；模型走 Ollama registry（非 HuggingFace）。
+> 服务**强制 HTTPS**：镜像内置自签名证书，无证书会直接退出、不回退 HTTP。
 
 ## 运行
 
@@ -77,6 +79,8 @@ seal-util/
 docker run -d --name seal-util -p 20003:20003 seal-util:1.0.0
 ```
 
+> 访问走 HTTPS，证书为自签名，curl 需带 `-k`。
+
 ## API
 
 ### 健康检查
@@ -84,6 +88,10 @@ docker run -d --name seal-util -p 20003:20003 seal-util:1.0.0
 ```
 GET /health
 → 200 {"status":"ok","model":"glm-ocr:q8_0"}
+```
+
+```bash
+curl -k https://localhost:20003/health
 ```
 
 ### 印章识别
@@ -99,7 +107,7 @@ Content-Type: multipart/form-data   字段 file=图片/PDF
 ```json
 {
   "has_seal": true,
-  "seal_text": ["中国石油天然气股份有限公司四川销售分公司", "发票专用章", "510105711890927"],
+  "seal_text": ["XX科技有限公司", "财务专用章", "91310000XXXXXXXX"],
   "seal_regions": [
     {"bbox": [x1, y1, x2, y2], "text": "...", "text_lines": ["..."]}
   ],
@@ -119,13 +127,13 @@ Content-Type: multipart/form-data   字段 file=图片/PDF
 
 ```bash
 # 图片
-curl -X POST http://localhost:20003/parse -F 'file=@seal.png'
+curl -k -X POST https://localhost:20003/parse -F 'file=@seal.png'
 
 # PDF（取首页）
-curl -X POST http://localhost:20003/parse -F 'file=@document.pdf'
+curl -k -X POST https://localhost:20003/parse -F 'file=@document.pdf'
 
 # base64
-curl -X POST http://localhost:20003/parse \
+curl -k -X POST https://localhost:20003/parse \
   -H 'Content-Type: application/json' \
   -d '{"image":"<base64>"}'
 ```
@@ -159,6 +167,8 @@ tar -xzf seal-util-deploy-config.1.0.0.<ts>.tar.gz
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PORT` | 20003 | Flask 对外端口 |
+| `TLS_CERT_FILE` | /app/certs/cert.pem | HTTPS 证书（强制，缺失则退出） |
+| `TLS_KEY_FILE` | /app/certs/key.pem | HTTPS 私钥（强制，缺失则退出） |
 | `OLLAMA_HOST` | 127.0.0.1:11434 | Ollama 内部地址 |
 | `OLLAMA_MODELS` | /opt/ollama/models | 模型目录 |
 | `GLM_OCR_MODEL` | glm-ocr:q8_0 | Ollama 模型名 |
