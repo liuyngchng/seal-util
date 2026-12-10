@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ────────────────────────────────────────────────────────────────
+# seal-util 构建脚本 —— 构建 GLM-OCR 印章识别服务 Docker 镜像（CPU）
+#
+#   ./build/build.sh                 # 构建镜像（需联网下载模型/依赖）
+#   ./build/build.sh --no-prune      # 构建成功后不清理悬空镜像
+#   ./build/build.sh -x              # 输出详细构建日志
+#
+# 说明：
+#   1. 模型 glm-ocr:q8_0(GGUF) 从 Ollama registry 下载（走国内可达 CDN，
+#      不经过 HuggingFace），存到 .scratch/models，随镜像一起离线分发。
+#   2. Ollama CPU 运行时二进制从官方镜像提取，剔除 CUDA/Vulkan/MLX。
+#   3. 容器内外端口均为 20003。
+# ────────────────────────────────────────────────────────────────
+
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="1.0.0"
+IMAGE="seal-util:${VERSION}"
+
+cd "$SCRIPT_DIR"
+
+usage() {
+  cat <<'EOF'
+用法: ./build/build.sh [参数...]
+
+  -x | verbose       输出详细构建日志（--progress=plain）
+  --no-prune         构建成功后不清理悬空镜像（默认清理）
+  -h | --help        显示本帮助
+
+示例:
+  ./build/build.sh
+EOF
+}
+
+PROGRESS=""
+PRUNE=true
+for arg in "$@"; do
+  case "$arg" in
+    -x|verbose) PROGRESS="--progress=plain" ;;
+    --no-prune) PRUNE=false ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) echo "WARNING: 未知参数 '$arg'，已忽略" ;;
+  esac
+done
+
+if ! command -v docker &>/dev/null; then
+  echo "ERROR: docker not found" >&2; exit 1
+fi
+
+# ── 1. 下载模型 GGUF（离线镜像内置）─────────────────────────────
+echo "=== [1/4] 准备 GLM-OCR 模型 (glm-ocr:q8_0) ==="
+MODEL_DIR="$SCRIPT_DIR/.scratch/models"
+if [[ -f "$MODEL_DIR/manifests/registry.ollama.ai/library/glm-ocr/q8_0" ]]; then
+  echo "  模型已存在，跳过下载。"
+else
+  echo "  从 Ollama registry 拉取 glm-ocr:q8_0 ..."
+  mkdir -p "$MODEL_DIR"
+  docker run --rm --entrypoint sh \
+    -v "$MODEL_DIR:/models" \
+    docker.m.daocloud.io/ollama/ollama:latest -c '
+      export OLLAMA_MODELS=/models
+      ollama serve >/tmp/olog 2>&1 &
+      SVPID=$!
+      sleep 3
+      ollama pull glm-ocr:q8_0
+      kill "$SVPID" 2>/dev/null || true
+    ' 2>&1 | tail -20
+fi
+
+# ── 2. 提取 Ollama CPU 运行时（剔除 GPU 库）─────────────────────
+echo "=== [2/4] 提取 Ollama CPU 运行时 ==="
+RT_DIR="$SCRIPT_DIR/.scratch"
+if [[ ! -f "$RT_DIR/bin/ollama" ]]; then
+  docker pull -q docker.m.daocloud.io/ollama/ollama:latest
+  CID=$(docker create docker.m.daocloud.io/ollama/ollama:latest)
+  mkdir -p "$RT_DIR/bin" "$RT_DIR/lib"
+  docker cp "$CID:/usr/bin/ollama" "$RT_DIR/bin/ollama"
+  docker cp "$CID:/lib/ollama" "$RT_DIR/lib/ollama"
+  docker rm "$CID" >/dev/null
+  # 剔除 GPU 专属目录（CPU-only 部署）
+  rm -rf "$RT_DIR/lib/ollama/cuda_v12" \
+         "$RT_DIR/lib/ollama/cuda_v13" \
+         "$RT_DIR/lib/ollama/vulkan" \
+         "$RT_DIR/lib/ollama/mlx_cuda_v13" \
+         "$RT_DIR/lib/ollama/include"
+  echo "  运行时提取完成：$(du -sh "$RT_DIR" | cut -f1)"
+else
+  echo "  运行时已存在，跳过。"
+fi
+
+# ── 3. 构建镜像 ─────────────────────────────────────────────────
+echo "=== [3/4] 构建镜像 $IMAGE ==="
+docker buildx build --load \
+  ${PROGRESS:+"$PROGRESS"} \
+  -t "$IMAGE" \
+  -f "$SCRIPT_DIR/build/Dockerfile" \
+  "$SCRIPT_DIR"
+
+# ── 4. 清理悬空镜像 ─────────────────────────────────────────────
+if $PRUNE; then
+  docker image prune -f >/dev/null 2>&1 || true
+fi
+
+echo ""
+echo "=== 构建完成 ==="
+echo "  镜像: $IMAGE"
+echo ""
+echo "  运行:"
+echo "    docker run -d --name seal-util -p 20003:20003 $IMAGE"
+echo "  测试:"
+echo "    curl http://localhost:20003/health"
+echo "    curl -X POST http://localhost:20003/parse -F 'file=@seal.png'"
+echo ""
+echo "  交付（导出镜像 + 部署包）: ./build/delivery.sh"

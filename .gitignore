@@ -1,0 +1,18 @@
+# 构建产物 / 交付归档
+.scratch/
+*.tar
+*.tar.gz
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行日志 / 缓存
+logs/
+cache/
+
+# 本地环境
+.env

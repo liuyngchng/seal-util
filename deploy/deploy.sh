@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ────────────────────────────────────────────────────────────────
+# 部署 seal-util 容器（网桥模式，llm_net，端口 20003）
+#
+#   ./deploy/deploy.sh
+#
+# 说明：
+#   - 复用 llm_net 网桥，容器名 seal-util 注册到网桥，供网桥内其他容器访问。
+#   - 容器内外端口均 20003。
+# ────────────────────────────────────────────────────────────────
+
+CONTAINER="seal-util"
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="1.0.0"
+IMAGE="seal-util:$VERSION"
+
+if ! docker image inspect "$IMAGE" &>/dev/null; then
+  echo "错误：镜像 $IMAGE 不存在，请先执行 ./build/build.sh"
+  exit 1
+fi
+
+# 创建/复用 llm_net
+if ! docker network inspect llm_net >/dev/null 2>&1; then
+  echo "创建 llm_net 网桥"
+  docker network create --driver bridge llm_net
+fi
+
+# 幂等重建容器
+docker stop "$CONTAINER" 2>/dev/null || true
+docker rm "$CONTAINER" 2>/dev/null || true
+
+echo "正在创建容器 $CONTAINER ..."
+docker run -dit --name "$CONTAINER" \
+  --restart unless-stopped \
+  --network llm_net \
+  -p 20003:20003 \
+  "$IMAGE"
+
+echo "容器 $CONTAINER 已启动"
+docker ps | grep "$CONTAINER" --color=always || true
+
+echo -e "\n\033[1;32m══════════════════════════════════════════════════════════════\033[0m"
+echo -e "\033[1;32m  访问地址（宿主机 / llm_net 网桥内）：                    \033[0m"
+echo -e "\033[1;32m      http://localhost:20003/health                        \033[0m"
+echo -e "\033[1;32m      http://seal-util:20003/health （网桥内）             \033[0m"
+echo -e "\033[1;32m══════════════════════════════════════════════════════════════\033[0m\n"
+
+docker logs -f "$CONTAINER"
