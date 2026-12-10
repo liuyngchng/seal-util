@@ -46,6 +46,7 @@ tar -czf "$DEPLOY_FILE" \
   -C "$SCRIPT_DIR" \
   deploy/deploy.sh \
   deploy/deploy-host.sh \
+  deploy/common.sh \
   README.md \
   API.md
 ls -lh "$DEPLOY_FILE"
