@@ -10,7 +10,8 @@ set -euo pipefail
 #
 # 说明：
 #   1. 模型 glm-ocr:q8_0(GGUF) 从 Ollama registry 下载（走国内可达 CDN，
-#      不经过 HuggingFace），存到 .scratch/models，随镜像一起离线分发。
+#      不经过 HuggingFace），存到 models/，作为独立模型包离线分发，
+#      运行时以目录挂载加载，不再打进镜像。
 #   2. Ollama CPU 运行时二进制从官方镜像提取，剔除 CUDA/Vulkan/MLX。
 #   3. 容器内外端口均为 20003。
 # ────────────────────────────────────────────────────────────────
@@ -49,15 +50,18 @@ if ! command -v docker &>/dev/null; then
   echo "ERROR: docker not found" >&2; exit 1
 fi
 
-# ── 1. 下载模型 GGUF（离线镜像内置）─────────────────────────────
+# ── 1. 下载模型 GGUF（独立模型包，运行时挂载加载，不进镜像）─────
 echo "=== [1/4] 准备 GLM-OCR 模型 (glm-ocr:q8_0) ==="
-MODEL_DIR="$SCRIPT_DIR/.scratch/models"
+MODEL_DIR="$SCRIPT_DIR/models"
 if [[ -f "$MODEL_DIR/manifests/registry.ollama.ai/library/glm-ocr/q8_0" ]]; then
   echo "  模型已存在，跳过下载。"
 else
   echo "  从 Ollama registry 拉取 glm-ocr:q8_0 ..."
   mkdir -p "$MODEL_DIR"
+  # --user $(id -u):$(id -g) 让模型以当前用户落盘，避免 root 属主导致后续
+  # tar 打包时 Permission denied（此前 metadata/*.json 是 600 仅 root 可读）。
   docker run --rm --entrypoint sh \
+    --user "$(id -u):$(id -g)" \
     -v "$MODEL_DIR:/models" \
     docker.m.daocloud.io/ollama/ollama:latest -c '
       export OLLAMA_MODELS=/models
@@ -69,7 +73,7 @@ else
     ' 2>&1 | tail -20
 fi
 
-# ── 2. 提取 Ollama CPU 运行时（剔除 GPU 库）─────────────────────
+# ── 2. 提取 Ollama CPU 运行时（剔除 GPU 库，仍打进镜像）─────────
 echo "=== [2/4] 提取 Ollama CPU 运行时 ==="
 RT_DIR="$SCRIPT_DIR/.scratch"
 if [[ ! -f "$RT_DIR/bin/ollama" ]]; then
@@ -116,6 +120,7 @@ echo ""
 echo "  运行:"
 echo "    docker run -d --name seal-util -p 20003:20003 \\"
 echo "      -v \$(pwd)/logs:/app/logs \\"
+echo "      -v \$(pwd)/models:/opt/ollama/models \\"
 echo "      $IMAGE"
 echo "  测试:"
 echo "    curl -k https://localhost:20003/health"

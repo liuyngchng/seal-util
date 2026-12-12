@@ -25,7 +25,7 @@
 ## 3. 模型与离线约束
 
 - 模型为 `glm-ocr:q8_0`（GGUF 量化，Ollama/llama.cpp 运行时）。
-- 模型与 Python 依赖都必须在**构建期**下载并打进镜像，运行时全程离线。
+- 模型在构建期下载到 `models/`（独立模型包，不入 git），运行时以目录挂载加载、**不进镜像**；Python 依赖在构建期下载并打进镜像。运行时全程离线。
 - 模型来源是 Ollama registry（`registry.ollama.ai`），**不使用 HuggingFace**；Docker Hub 走 `docker.m.daocloud.io`；PyPI 走清华镜像；apt 走清华镜像。
 
 ## 4. 目录结构
@@ -38,10 +38,11 @@ seal-util/
 ├── build/              # Dockerfile / build.sh / delivery.sh / gen_cert.sh
 ├── deploy/             # deploy.sh（网桥）/ deploy-host.sh（host）
 ├── certs/              # 自签名证书（含私钥，不入 git）
-└── .scratch/           # 构建产物（模型 GGUF + Ollama 运行时，不入 git）
+├── models/             # 模型 GGUF（构建期下载，运行时挂载，不入 git）
+└── .scratch/           # 构建产物（Ollama 运行时，不入 git）
 ```
 
-- `certs/` 和 `.scratch/` 均已被 `.gitignore` 忽略，不要提交。
+- `certs/`、`models/` 和 `.scratch/` 均已被 `.gitignore` 忽略，不要提交。
 - 修改 `app.py` 后先 `python3 -m py_compile app.py` 做语法检查；改 shell 脚本后先 `bash -n` 检查。
 
 ## 5. 对外接口对齐

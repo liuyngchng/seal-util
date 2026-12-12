@@ -46,6 +46,13 @@ if [[ "${MEM_HALF_MB:-0}" != "0" ]]; then
   MEM_ARGS=(--memory "${MEM_HALF_MB}m")
 fi
 
+# 模型已从镜像分离：部署前先确认 models/ 已下载，再挂载进容器。
+MODEL_DIR="$SCRIPT_DIR/models"
+if [[ ! -f "$MODEL_DIR/manifests/registry.ollama.ai/library/glm-ocr/q8_0" ]]; then
+  echo "错误：未找到模型目录 $MODEL_DIR，请先在联网环境执行 ./build/build.sh 下载模型" >&2
+  exit 1
+fi
+
 echo "正在创建容器 $CONTAINER ..."
 mkdir -p "$SCRIPT_DIR/logs"
 docker run -dit --name "$CONTAINER" \
@@ -55,6 +62,7 @@ docker run -dit --name "$CONTAINER" \
   "${MEM_ARGS[@]}" \
   -e OLLAMA_NUM_PARALLEL="$NUM_PARALLEL" \
   -v "$SCRIPT_DIR/logs:/app/logs" \
+  -v "$MODEL_DIR:/opt/ollama/models" \
   -p 20003:20003 \
   "$IMAGE"
 

@@ -6,13 +6,16 @@
 #   Ollama(CPU / llama.cpp) 加载 GLM-OCR GGUF(q8_0) 模型
 #   + Flask 服务(seal-util) 做红章定位裁剪 + 调用 Ollama 识别
 #
-# 全程离线：模型(GGUF)与 Python 依赖均已在构建期下载进镜像。
+# 全程离线：Python 依赖在构建期下载进镜像；模型(GGUF)在构建期下载到
+# models/，作为独立包离线分发，运行时以目录挂载加载（不进镜像）。
 #
 # 构建：
-#   ./build/build.sh          # 联网构建（模型已内置在 .scratch/models）
+#   ./build/build.sh          # 联网构建（模型下载到 models/，运行时挂载）
 #
 # 运行（容器内外端口均 20003）：
-#   docker run -d --name seal-util -p 20003:20003 seal-util:1.0.0
+#   docker run -d --name seal-util -p 20003:20003 \
+#     -v $PWD/models:/opt/ollama/models \
+#     seal-util:1.0.0
 #
 # 说明：GLM-OCR 是 VLM，CPU 推理较慢（单张印章约数秒~数十秒），
 #       建议服务器预留 >=16GB 内存；首次请求加载模型到内存。
@@ -52,8 +55,9 @@ COPY .scratch/bin/ollama /usr/bin/ollama
 COPY .scratch/lib/ollama /usr/lib/ollama
 RUN chmod +x /usr/bin/ollama
 
-# ── GLM-OCR 模型（GGUF q8_0，构建期已下载）────────────────────
-COPY .scratch/models /opt/ollama/models
+# ── GLM-OCR 模型（GGUF q8_0）：已从镜像分离 ────────────────────
+# 模型不再打进镜像，运行时由宿主机目录挂载到 /opt/ollama/models
+#（OLLAMA_MODELS 指向该目录，部署脚本 / 手动运行负责挂载）。
 
 # ── 服务代码 ───────────────────────────────────────────────────
 COPY app.py /app/app.py

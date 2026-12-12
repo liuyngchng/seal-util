@@ -32,6 +32,13 @@ docker rm "$CONTAINER" 2>/dev/null || true
 
 echo -e "\033[1;31m资源分配：宿主机 ${TOTAL_CPUS} 核 / 可用内存 ${MEM_AVAIL_GB}GB，本服务并发 OLLAMA_NUM_PARALLEL=${NUM_PARALLEL}（host 模式不限制 CPU 配额）\033[0m"
 
+# 模型已从镜像分离：部署前先确认 models/ 已下载，再挂载进容器。
+MODEL_DIR="$SCRIPT_DIR/models"
+if [[ ! -f "$MODEL_DIR/manifests/registry.ollama.ai/library/glm-ocr/q8_0" ]]; then
+  echo "错误：未找到模型目录 $MODEL_DIR，请先在联网环境执行 ./build/build.sh 下载模型" >&2
+  exit 1
+fi
+
 echo "正在创建容器 $CONTAINER (--network host) ..."
 mkdir -p "$SCRIPT_DIR/logs"
 docker run -dit --name "$CONTAINER" \
@@ -40,6 +47,7 @@ docker run -dit --name "$CONTAINER" \
   -e PORT="$PORT" \
   -e OLLAMA_NUM_PARALLEL="$NUM_PARALLEL" \
   -v "$SCRIPT_DIR/logs:/app/logs" \
+  -v "$MODEL_DIR:/opt/ollama/models" \
   "$IMAGE"
 
 echo "容器 $CONTAINER 已启动"

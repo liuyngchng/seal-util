@@ -1,5 +1,6 @@
 # 构建产物 / 交付归档
 .scratch/
+models/
 *.tar
 *.tar.gz
 

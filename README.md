@@ -15,11 +15,11 @@
 │        │ POST /api/generate          │                   │
 │        ▼                             ▼                   │
 │  Ollama (llama.cpp, CPU) ◄── GLM-OCR GGUF q8_0          │
-│  127.0.0.1:11434                  (~1.8GB, 内置离线)     │
+│  127.0.0.1:11434          (models/ 目录挂载加载，不进镜像)│
 └──────────────────────────────────────────────────────────┘
 ```
 
-- **模型**：`glm-ocr:q8_0`（GGUF 量化，Ollama/llama.cpp 运行时），构建期从 Ollama registry 下载并打进镜像，**不经过 HuggingFace**。
+- **模型**：`glm-ocr:q8_0`（GGUF 量化，Ollama/llama.cpp 运行时），构建期从 Ollama registry 下载到 `models/`（**不经过 HuggingFace**），作为独立模型包离线分发，运行时以目录挂载加载、**不进镜像**。
 - **印章定位**：圆形/椭圆印章检测（不限颜色）——红色印章走 HSV 检测，黑/蓝/复印章走灰度 Otsu 兜底；两条路径都做形状过滤（圆度 + 最小外接圆填充率），环形文字 + 中心文字合并为整体。
 - **识别**：裁剪后的印章图交给 GLM-OCR，返回环形/中心文字。
 
@@ -49,7 +49,8 @@ seal-util/
 │   ├── common.sh           # 资源探测（CPU/内存/并发推导，两个部署脚本共用）
 │   ├── deploy.sh           # 部署（llm_net 网桥模式）
 │   └── deploy-host.sh      # 部署（host 网络模式）
-└── .scratch/               # 构建产物（模型 GGUF + Ollama CPU 运行时，可删除重建）
+├── models/                 # 模型目录（构建期下载，运行时挂载加载，不入 git）
+└── .scratch/               # 构建产物（Ollama CPU 运行时，可删除重建）
 ```
 
 ## 构建
@@ -59,10 +60,10 @@ seal-util/
 ```
 
 构建过程：
-1. 从 Ollama registry 拉取 `glm-ocr:q8_0`（~1.8GB，国内可达 CDN）
+1. 从 Ollama registry 拉取 `glm-ocr:q8_0`（~1.8GB，国内可达 CDN）到 `models/`
 2. 从官方 Ollama 镜像提取 CPU 运行时（剔除 CUDA/Vulkan/MLX）
 3. 生成自签名证书（`build/gen_cert.sh`，RSA-2048，10 年，SAN: localhost,seal-util）
-4. 构建镜像 `seal-util:1.0.0`
+4. 构建镜像 `seal-util:1.0.0`（**不含模型**，模型运行时挂载）
 
 > 依赖源说明：Python 依赖走清华 PyPI 镜像；模型走 Ollama registry（非 HuggingFace）。
 > 服务**强制 HTTPS**：镜像内置自签名证书，无证书会直接退出、不回退 HTTP。
@@ -76,13 +77,15 @@ seal-util/
 # 或 host 网络模式（端口 20003）
 ./deploy/deploy-host.sh
 
-# 手动运行（网桥模式；日志目录挂到宿主机 ./logs）
+# 手动运行（网桥模式；模型目录 + 日志目录挂到宿主机）
 docker run -d --name seal-util -p 20003:20003 \
+  -v "$PWD/models:/opt/ollama/models" \
   -v "$PWD/logs:/app/logs" \
   seal-util:1.0.0
 ```
 
 > 访问走 HTTPS，证书为自签名，curl 需带 `-k`。
+> **模型已从镜像分离**：容器启动会校验 `models/` 是否已挂载，缺失会直接退出。
 
 ### 资源自动分配（部署脚本内置）
 
@@ -229,16 +232,21 @@ wait
 ```
 
 产物（项目根目录）：
-- `seal-util.1.0.0.<ts>.tar.gz` — Docker 镜像归档
+- `seal-util.1.0.0.<ts>.tar.gz` — Docker 镜像归档（不含模型）
+- `seal-util.models.1.0.0.<ts>.tar` — 模型归档（独立交付，解压得 `models/`）
 - `seal-util-deploy-config.1.0.0.<ts>.tar.gz` — 部署脚本 + 文档
 
 目标服务器加载：
 
 ```bash
 docker load -i seal-util.1.0.0.<ts>.tar.gz
+tar -xf seal-util.models.1.0.0.<ts>.tar      # 解出 models/ 目录
 tar -xzf seal-util-deploy-config.1.0.0.<ts>.tar.gz
 ./deploy/deploy.sh
 ```
+
+> 部署脚本会校验 `models/` 目录存在，否则报错退出。模型与镜像分离后，
+> 更新镜像不必重复搬运模型，反之亦然。
 
 ## 环境变量
 
@@ -250,7 +258,7 @@ tar -xzf seal-util-deploy-config.1.0.0.<ts>.tar.gz
 | `TLS_CERT_FILE` | /app/certs/cert.pem | HTTPS 证书（强制，缺失则退出） |
 | `TLS_KEY_FILE` | /app/certs/key.pem | HTTPS 私钥（强制，缺失则退出） |
 | `OLLAMA_HOST` | 127.0.0.1:11434 | Ollama 内部地址 |
-| `OLLAMA_MODELS` | /opt/ollama/models | 模型目录 |
+| `OLLAMA_MODELS` | /opt/ollama/models | 模型目录（部署时挂载宿主机 `models/`） |
 | `GLM_OCR_MODEL` | glm-ocr:q8_0 | Ollama 模型名 |
 | `SEAL_MIN_AREA` | 300 | 印章最小面积（像素） |
 | `SEAL_MIN_CIRCULARITY` | 0.6 | 印章外轮廓最小圆度（越接近 1 越圆） |

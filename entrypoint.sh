@@ -37,9 +37,15 @@ curl -sf "http://${OLLAMA_HOST}/api/version" >/dev/null 2>&1 || {
 }
 echo "[entrypoint] ollama ready: $(curl -s http://${OLLAMA_HOST}/api/version)"
 
-# 确保模型存在（离线镜像内已内置，此处仅打印信息）
+# 模型已从镜像分离：OLLAMA_MODELS 目录必须由宿主机挂载（或手动提供）。
+# 启动时校验模型存在，缺失则明确报错退出，避免请求时才报 "model not found"。
 echo "[entrypoint] available models:"
 /usr/bin/ollama list 2>&1 || true
+if ! /usr/bin/ollama list 2>/dev/null | awk '{print $1}' | grep -Fxq "${GLM_OCR_MODEL:-glm-ocr:q8_0}"; then
+  echo "[entrypoint] FATAL: 未找到模型 ${GLM_OCR_MODEL:-glm-ocr:q8_0}，" \
+       "请挂载模型目录到 ${OLLAMA_MODELS}（例如 -v \$PWD/models:/opt/ollama/models）" >&2
+  exit 1
+fi
 
 echo "[entrypoint] starting Flask (HTTPS) on :${PORT:-20003}"
 # gunicorn：单 worker 多线程（gthread），与 Flask threaded=True 语义一致但线程数可控；
