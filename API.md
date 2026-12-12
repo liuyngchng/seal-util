@@ -22,17 +22,31 @@ POST /parse
 POST /glmocr/parse    （兼容别名）
 ```
 
-接收整页文档/图片（或已裁剪的印章图），定位红色印章并识别文字。
+接收整页文档/图片（或已裁剪的印章图），定位圆形/椭圆印章并识别文字。
+
+### 支持的输入文件格式
+
+| 类别 | 格式（扩展名） | 说明 |
+|---|---|---|
+| 位图 | PNG、JPEG/JPG、BMP、GIF、TIFF/TIF、WebP | 常用格式，推荐 PNG / JPEG |
+| 其他位图 | ICO、PPM/PGM、TGA、PCX 等 | 由 Pillow 解码；实际支持范围以镜像内 Pillow 版本为准 |
+| 文档 | PDF | 仅识别**第一页（首页）**，按 200 DPI 渲染 |
+
+> 图片内容按**文件头嗅探**识别，与扩展名无关：只要字节内容可被 Pillow 解码即可。
+> 补充说明：
+> - 彩色 / 灰度 / 带透明通道（RGBA）的图片均可输入；透明通道会被丢弃、按 RGB 处理。
+> - **不支持**远程 URL（服务离线运行）；**不支持** SVG（需额外渲染器）。
+> - 请求体上限 64MB（`MAX_CONTENT_LENGTH`）。
 
 ### 输入方式（三选一）
 
 | 方式 | Content-Type | 字段 |
 |---|---|---|
-| 文件上传 | `multipart/form-data` | `file`（图片或 PDF） |
-| JSON base64 | `application/json` | `image`（纯 base64 或 `data:image/...;base64,...`） |
-| JSON 路径 | `application/json` | `image`（服务器本地文件路径） |
+| 文件上传 | `multipart/form-data` | `file`（图片或 PDF，字段名固定为 `file`） |
+| JSON base64 | `application/json` | `image`（纯 base64，或 `data:image/...;base64,...`） |
+| JSON 路径 | `application/json` | `image`（**服务器**本地文件路径） |
 
-> 说明：离线运行，**不支持远程 URL** 输入。PDF 仅识别首页。
+> JSON 字段同时接受 `image` / `images` / `file` / `base64` 任一（传数组则取第一个元素）。
 > 服务为 **HTTPS**（自签名证书），curl 需带 `-k`。
 
 ### 请求示例
@@ -45,6 +59,16 @@ curl -k -X POST https://localhost:20003/parse -F 'file=@seal.png'
 curl -k -X POST https://localhost:20003/parse \
   -H 'Content-Type: application/json' \
   -d '{"image":"<base64>"}'
+
+# base64 data URI
+curl -k -X POST https://localhost:20003/parse \
+  -H 'Content-Type: application/json' \
+  -d '{"image":"data:image/png;base64,<base64>"}'
+
+# 服务器本地路径（仅服务器本机可访问的文件）
+curl -k -X POST https://localhost:20003/parse \
+  -H 'Content-Type: application/json' \
+  -d '{"image":"/data/upload/seal.png"}'
 
 # PDF
 curl -k -X POST https://localhost:20003/parse -F 'file=@document.pdf'

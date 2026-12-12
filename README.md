@@ -134,6 +134,17 @@ Content-Type: multipart/form-data   字段 file=图片/PDF
 或 Content-Type: application/json   {"image": "<base64>" | "<data:image...>" | "<本地路径>"}
 ```
 
+支持的文件格式：
+
+| 类别 | 格式 |
+|---|---|
+| 位图 | PNG、JPEG/JPG、BMP、GIF、TIFF/TIF、WebP（推荐 PNG / JPEG） |
+| 其他位图 | ICO、PPM/PGM、TGA、PCX 等（以镜像内 Pillow 版本为准） |
+| 文档 | PDF（仅识别首页，按 200 DPI 渲染） |
+
+> 图片按文件头嗅探识别（与扩展名无关）；彩色/灰度/RGBA 均可输入。
+> 不支持远程 URL、SVG；请求体上限 64MB。详见 `API.md`。
+
 响应：
 
 ```json
