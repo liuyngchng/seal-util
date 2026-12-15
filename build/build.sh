@@ -30,21 +30,51 @@ usage() {
   --no-prune         构建成功后不清理悬空镜像（默认清理）
   -h | --help        显示本帮助
 
+代理参数（可选，不带 = 时继承环境变量 http_proxy/https_proxy/no_proxy，
+仅构建期使用，不写入最终镜像）:
+  http_proxy=<url>        设置 HTTP 代理
+  https_proxy=<url>       设置 HTTPS 代理
+  no_proxy=<url>          设置不走代理的地址列表
+
 示例:
   ./build/build.sh
+  ./build/build.sh http_proxy=http://proxy:8080 https_proxy=http://proxy:8080
 EOF
 }
 
 PROGRESS=""
 PRUNE=true
+HTTP_PROXY_VAL=""
+HTTPS_PROXY_VAL=""
+NO_PROXY_VAL=""
 for arg in "$@"; do
   case "$arg" in
     -x|verbose) PROGRESS="--progress=plain" ;;
     --no-prune) PRUNE=false ;;
     -h|--help|help) usage; exit 0 ;;
+    http_proxy=*|HTTP_PROXY=*)   HTTP_PROXY_VAL="${arg#*=}" ;;
+    https_proxy=*|HTTPS_PROXY=*) HTTPS_PROXY_VAL="${arg#*=}" ;;
+    no_proxy=*|NO_PROXY=*)       NO_PROXY_VAL="${arg#*=}" ;;
     *) echo "WARNING: 未知参数 '$arg'，已忽略" ;;
   esac
 done
+
+# 不带 = 时继承环境变量（大写优先，与 Dockerfile ARG 命名一致）
+HTTP_PROXY_VAL="${HTTP_PROXY_VAL:-${HTTP_PROXY:-${http_proxy:-}}}"
+HTTPS_PROXY_VAL="${HTTPS_PROXY_VAL:-${HTTPS_PROXY:-${https_proxy:-}}}"
+NO_PROXY_VAL="${NO_PROXY_VAL:-${NO_PROXY:-${no_proxy:-}}}"
+
+# 自动补全 scheme（裸 IP:端口 → http://IP:端口）
+add_scheme() {
+  local v="$1"
+  [[ -z "$v" || "$v" == *"://"* ]] && { printf '%s' "$v"; return; }
+  printf 'http://%s' "$v"
+}
+HTTP_PROXY_VAL="$(add_scheme "$HTTP_PROXY_VAL")"
+HTTPS_PROXY_VAL="$(add_scheme "$HTTPS_PROXY_VAL")"
+
+# 仅构建期使用的代理导出（docker run 拉模型时传给容器内 ollama；不写进最终镜像）
+export http_proxy="$HTTP_PROXY_VAL" https_proxy="$HTTPS_PROXY_VAL" no_proxy="$NO_PROXY_VAL"
 
 if ! command -v docker &>/dev/null; then
   echo "ERROR: docker not found" >&2; exit 1
@@ -60,8 +90,17 @@ else
   mkdir -p "$MODEL_DIR"
   # --user $(id -u):$(id -g) 让模型以当前用户落盘，避免 root 属主导致后续
   # tar 打包时 Permission denied（此前 metadata/*.json 是 600 仅 root 可读）。
+  # 容器内 ollama 直连 registry.ollama.ai，需显式注入代理（daemon 的代理
+  # 只作用于 docker pull，不影响这里容器内进程）；用 -e 注入仅本次运行有效，
+  # 不落盘、不进镜像。
   docker run --rm --entrypoint sh \
     --user "$(id -u):$(id -g)" \
+    -e http_proxy="$http_proxy" \
+    -e https_proxy="$https_proxy" \
+    -e no_proxy="$no_proxy" \
+    -e HTTP_PROXY="$http_proxy" \
+    -e HTTPS_PROXY="$https_proxy" \
+    -e NO_PROXY="$no_proxy" \
     -v "$MODEL_DIR:/models" \
     docker.m.daocloud.io/ollama/ollama:latest -c '
       export OLLAMA_MODELS=/models
@@ -102,8 +141,21 @@ mkdir -p "$SCRIPT_DIR/certs"
 
 # ── 4. 构建镜像 ─────────────────────────────────────────────────
 echo "=== [4/4] 构建镜像 $IMAGE ==="
+
+# 代理以 --build-arg 传入 Dockerfile（ARG，非 ENV），构建期 apt/pip 走代理，
+# 用完即删，不写入最终镜像。
+DOCKER_BUILD_ARGS=()
+if [[ -n "$HTTP_PROXY_VAL" || -n "$HTTPS_PROXY_VAL" ]]; then
+  DOCKER_BUILD_ARGS=(
+    --build-arg "HTTP_PROXY=$HTTP_PROXY_VAL"
+    --build-arg "HTTPS_PROXY=$HTTPS_PROXY_VAL"
+    --build-arg "NO_PROXY=$NO_PROXY_VAL"
+  )
+fi
+
 docker buildx build --load \
   ${PROGRESS:+"$PROGRESS"} \
+  "${DOCKER_BUILD_ARGS[@]}" \
   -t "$IMAGE" \
   -f "$SCRIPT_DIR/build/Dockerfile" \
   "$SCRIPT_DIR"

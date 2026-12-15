@@ -24,6 +24,15 @@
 # ── 运行基础镜像 ────────────────────────────────────────────────
 FROM python:3.12-slim
 
+# 代理仅构建期使用：由 build.sh 通过 --build-arg 传入（ARG，非 ENV，不写入最终镜像）。
+# apt/pip 用完即删/仅本层生效，确保代理信息不会残留在交付镜像里。
+ARG HTTP_PROXY=""
+ARG HTTPS_PROXY=""
+ARG NO_PROXY=""
+ARG http_proxy="$HTTP_PROXY"
+ARG https_proxy="$HTTPS_PROXY"
+ARG no_proxy="$NO_PROXY"
+
 # 时区/基础环境
 ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
@@ -32,19 +41,31 @@ ENV TZ=Asia/Shanghai \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # 系统依赖：libgomp1 供 ggml CPU 运行时使用；libgl1/libglib2.0 供 opencv
-RUN sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+RUN if [ -n "$HTTP_PROXY" ]; then \
+        echo 'Acquire::http::Proxy "'$HTTP_PROXY'";' > /etc/apt/apt.conf.d/01proxy; \
+    fi; \
+    if [ -n "$HTTPS_PROXY" ]; then \
+        echo 'Acquire::https::Proxy "'$HTTPS_PROXY'";' >> /etc/apt/apt.conf.d/01proxy; \
+    fi; \
+    sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
     && apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
         libglib2.0-0 \
         libgl1 \
         ca-certificates \
         curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/apt/apt.conf.d/01proxy
 
 # ── Python 依赖（用清华源加速，构建期下载）────────────────────
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir \
+RUN if [ -n "$http_proxy" ]; then \
+        export http_proxy="$http_proxy"; \
+        export https_proxy="$https_proxy"; \
+        export no_proxy="$no_proxy"; \
+    fi; \
+    pip install --no-cache-dir \
         -i https://pypi.tuna.tsinghua.edu.cn/simple \
         -r /app/requirements.txt
 
